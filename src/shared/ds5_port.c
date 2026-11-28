@@ -1,4 +1,5 @@
 #include "ds5_shm.h"
+#include "ds5_voice.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@ struct ds5_port {
     // Reader-side state, process-local.
     uint64_t mic_session_seen;
     bool mic_primed;
+    ds5_voice voice;
 };
 
 ds5_port *ds5_port_attach(void *mem, size_t size) {
@@ -27,6 +29,12 @@ ds5_port *ds5_port_attach(void *mem, size_t size) {
     ds5_ring_skip_to(&p->mic, ds5_ring_write_pos(&p->mic));
     p->mic_primed = false;
     return p;
+}
+
+uint64_t ds5_port_pad_snapshot(const ds5_port *p) {
+    if (!p) return 0;
+    const ds5_shm_layout *region = p->mem;
+    return atomic_load(&region->header.pad_snapshot);
 }
 
 void ds5_port_detach(ds5_port *p) {
@@ -73,20 +81,22 @@ uint32_t ds5_port_mic_read(ds5_port *p, float *mono, uint32_t frames) {
     if (session != p->mic_session_seen) {
         // A new mic session started: drop what is left of the previous one and prebuffer again.
         p->mic_session_seen = session;
+        memset(&p->voice, 0, sizeof p->voice);
         ds5_ring_skip_to(&p->mic, session);
         p->mic_primed = false;
     }
     if (!p->mic_primed) {
         if (ds5_ring_available(&p->mic) < DS5_MIC_PREBUFFER_FRAMES) {
-            memset(mono, 0, frames * sizeof *mono);
+            ds5_voice_render(&p->voice, mono, 0, frames);
             return 0;
         }
         p->mic_primed = true;
     }
     uint32_t got = ds5_ring_read(&p->mic, mono, frames);
     if (got < frames) {
-        memset(mono + got, 0, (frames - got) * sizeof *mono);
+
         p->mic_primed = false; // underrun: prebuffer again
     }
+    ds5_voice_render(&p->voice, mono, got, frames);
     return got;
 }

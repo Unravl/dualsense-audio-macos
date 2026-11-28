@@ -62,6 +62,7 @@ bool ds5_shm_check(const void *mem, size_t size);
 // The region must stay mapped until after ds5_port_detach.
 typedef struct ds5_port ds5_port;
 ds5_port *ds5_port_attach(void *mem, size_t size); // NULL if ds5_shm_check fails
+uint64_t ds5_port_pad_snapshot(const ds5_port *p);
 void ds5_port_detach(ds5_port *p);
 
 // Real-time safe (no locks, allocation, logging or syscalls). One writer thread and one reader thread.

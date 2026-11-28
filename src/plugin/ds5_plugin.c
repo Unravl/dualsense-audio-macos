@@ -665,6 +665,7 @@ static OSStatus plugin_property(const AudioObjectPropertyAddress *a, UInt32 qual
     return kAudioHardwareUnknownPropertyError;
 }
 
+enum { kPadSnapshot = 'd5pd' };
 static OSStatus device_property(const hal_device *d, const AudioObjectPropertyAddress *a, prop_value *out) {
     AudioObjectPropertyScope scope = a->mScope;
     bool own_scope = scope == device_scope(d);
@@ -690,6 +691,16 @@ static OSStatus device_property(const hal_device *d, const AudioObjectPropertyAd
         static const AudioObjectID controls[] = {kObjectID_SpeakerVolume, kObjectID_SpeakerMute};
         return put_ids(out, controls, d->input ? 0 : 2);
     }
+    case kAudioObjectPropertyCustomPropertyInfoList: {
+        const AudioServerPlugInCustomPropertyInfo info = {kPadSnapshot,
+            kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone};
+        return put(out, &info, d->input ? sizeof info : 0, sizeof info);
+    }
+    case kPadSnapshot:
+        if (!d->input || scope != kAudioObjectPropertyScopeGlobal) break;
+        out->size = sizeof(CFDataRef);
+        out->item_size = 0;
+        return noErr;
     case kAudioDevicePropertyDeviceUID: return put_string(out, d->uid);
     case kAudioDevicePropertyModelUID: return put_string(out, kModelUID);
     case kAudioDevicePropertyTransportType: return put_u32(out, kAudioDeviceTransportTypeVirtual);
@@ -966,7 +977,16 @@ static OSStatus DS5_GetPropertyData(AudioServerPlugInDriverRef inDriver, AudioOb
     }
     if (size) {
         if (!outData) return kAudioHardwareIllegalOperationError;
-        memcpy(outData, &value.v, size);
+        if (inAddress->mSelector == kPadSnapshot && inObjectID == kObjectID_Mic) {
+            ds5_port *port = port_acquire();
+            uint64_t state = ds5_port_pad_snapshot(port);
+            port_release();
+            CFDataRef data = CFDataCreate(NULL, (const UInt8 *)&state, sizeof state);
+            if (!data) return kAudioHardwareUnspecifiedError;
+            memcpy(outData, &data, sizeof data);
+        } else {
+            memcpy(outData, &value.v, size);
+        }
     }
     *outDataSize = size;
     return noErr;

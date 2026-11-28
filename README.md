@@ -157,3 +157,12 @@ Audio is encoded and decoded with [Opus](https://opus-codec.org).
 ## License
 
 [MIT](LICENSE). DualSense and PlayStation are trademarks of Sony Interactive Entertainment.
+
+
+## Live microphone processing and game-host integration
+
+The 48 kHz microphone reader applies a 135 Hz high-pass and a 6 dB peaking cut at 8.15 kHz before publishing samples. It estimates up to 30 ms of missing audio at a ring underrun from recent voiced history, or fades aperiodic audio quickly. Recovery fades in over 3 ms. This runs in the existing HAL callback with fixed storage and zero lookahead. The Opus decoder still handles gaps in the controller packet counter.
+
+The input device publishes a read-only Core Audio custom property, `d5pd`, global scope, main element, CFPropertyList containing eight bytes of CFData. The first byte is 1 for a valid controller report and 0 for inactive. Following bytes contain the state sequence, LX, LY, RX, RY, face/hat byte and shoulder/menu byte from a full Bluetooth state report. Audio packets do not enter this path. A supporting host reads the property only during capture, checks the version and length, and releases its controls if the sequence stops for 250 ms. The generic GameController path is exclusive during capture. Same-controller input requires a supporting host.
+
+The filter and packet parser tests run with CTest. They cover callback boundaries, finite concealment, short-gap energy, frequency response, initial silence and rejection of microphone packets as controller input.
