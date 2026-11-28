@@ -27,6 +27,7 @@ bool ds5_shm_format(void *mem, size_t size) {
     l->header.mic_capacity = DS5_SHM_MIC_CAPACITY;
     l->header.mic_bound = DS5_SHM_MIC_BOUND;
     atomic_init(&l->header.mic_session_start, 0);
+    atomic_init(&l->header.pad_snapshot, 0);
     atomic_thread_fence(memory_order_release); // magic last: a region with the magic is fully formatted
     l->header.magic = DS5_SHM_MAGIC;
     return true;

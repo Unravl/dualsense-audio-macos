@@ -9,7 +9,7 @@
 #include "ds5_shared.h"
 
 #define DS5_SHM_MAGIC 0x41355344u // "DS5A" in memory order
-#define DS5_SHM_VERSION 1u
+#define DS5_SHM_VERSION 2u
 
 enum {
     DS5_SHM_SPEAKER_CAPACITY = 16384,
@@ -36,6 +36,7 @@ typedef struct {
     // Mic ring position where the newest mic session starts. The daemon stores it when it opens a session;
     // the port reader discards everything before it and prebuffers again.
     _Alignas(DS5_CACHE_LINE) _Atomic uint64_t mic_session_start;
+    _Atomic uint64_t pad_snapshot;
 } ds5_shm_header;
 
 typedef struct {

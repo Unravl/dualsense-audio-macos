@@ -14,6 +14,7 @@
 #include "ds5_engine.h"
 
 #include "ds5_codec.h"
+#include "ds5_pad.h"
 #include "ds5_protocol.h"
 #include "ds5_shm.h"
 
@@ -82,6 +83,7 @@ struct ds5_engine {
     bool seized;
     uint8_t *input_buf;
     ds5_mic_decoder mic_dec;
+    uint8_t pad_generation; // Advances even when the controller is held still.
     bool mic_decoding; // our mic session is open: decode mic frames
     bool mic_frame_seen;
     bool mic_gave_up;
@@ -241,8 +243,16 @@ static void on_input_report(void *ctx, IOReturn result, void *sender, IOHIDRepor
         return;
     uint64_t t = now_ns();
     stats_note_input(e, t);
-    if (!e->mic_decoding || !ds5_is_mic_report(report, (size_t)len))
+    if (!e->mic_decoding) return;
+    if (!ds5_is_mic_report(report, (size_t)len)) {
+        uint64_t snapshot;
+        if (ds5_pad_snapshot(report, (size_t)len, e->pad_generation + 1, (uint8_t *)&snapshot)) {
+            ++e->pad_generation;
+            ds5_shm_layout *region = e->shm;
+            atomic_store(&region->header.pad_snapshot, snapshot);
+        }
         return;
+    }
     ds5_mic_result r = ds5_mic_decoder_push(&e->mic_dec, report, (size_t)len, mic_sink, e);
     e->mic_frame_seen = true;
     atomic_fetch_add_explicit(&e->mic_received, r.received, memory_order_relaxed);
@@ -319,6 +329,7 @@ static ds5_status mic_open_sequence(ds5_engine *e) {
 
 // Mic close (B) twice ~20 ms apart -> release the seize -> back to shared.
 static void mic_close_sequence(ds5_engine *e) {
+    atomic_store(&((ds5_shm_layout *)e->shm)->header.pad_snapshot, 0);
     e->mic_decoding = false;
     if (!e->device)
         return;
@@ -381,6 +392,7 @@ static bool attach_device(ds5_engine *e, IOHIDDeviceRef dev) {
 }
 
 static void detach_device(ds5_engine *e, bool notify) {
+    atomic_store(&((ds5_shm_layout *)e->shm)->header.pad_snapshot, 0);
     IOHIDDeviceRef dev = e->device;
     if (!dev)
         return;

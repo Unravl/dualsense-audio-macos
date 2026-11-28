@@ -52,3 +52,10 @@ add_custom_command(TARGET DualSenseAudio POST_BUILD
 file(GLOB CLI_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/cli/*.c)
 add_executable(ds5audio ${CLI_SOURCES})
 target_link_libraries(ds5audio PRIVATE ds5engine)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(voice_and_pad_tests tests/voice_and_pad.c)
+    target_link_libraries(voice_and_pad_tests PRIVATE ds5shared)
+    add_test(NAME voice_and_pad COMMAND voice_and_pad_tests)
+endif()
