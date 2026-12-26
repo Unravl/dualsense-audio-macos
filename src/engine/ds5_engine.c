@@ -34,6 +34,16 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <stddef.h>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+
 
 enum {
     MIC_OPEN_MAX_RESENDS = 4,
@@ -229,6 +239,73 @@ static bool send_speaker_report(ds5_engine *e, const uint8_t *frame1, const uint
 
 // MARK: - HID thread: device transitions
 
+static uid_t target_uid;
+// Called only on the daemon engine's HID thread.
+static int listener = -1, client = -1;
+static struct sockaddr_un socket_address;
+
+static void close_control_stream(void) {
+    if (client >= 0) close(client);
+    client = -1;
+    if (listener >= 0) {
+        close(listener);
+        unlink(socket_address.sun_path);
+    }
+    listener = -1;
+}
+static int nonblock(int fd){
+    return fcntl(fd,F_SETFL,O_NONBLOCK);
+}
+static void open_control_stream(void){
+    if (geteuid() != 0 || listener >= 0) return;
+    char *end=NULL;
+    const char *value=getenv("BRIDGE_USER_ID");
+    if(!value||!*value)return;
+    unsigned long u=strtoul(value,&end,10);
+    if(*end||u<501||u>=2147483647)return;
+    target_uid=(uid_t)u;
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    snprintf(a.sun_path, sizeof a.sun_path, "/var/run/ds5-pad-%u.sock", target_uid);
+    a.sun_len=sizeof(a);
+    int s=socket(AF_UNIX,SOCK_STREAM,0);
+    if(s<0)return;
+    unlink(a.sun_path);
+    if (nonblock(s) || bind(s, (struct sockaddr *)&a, sizeof a)) {
+        close(s);
+        return;
+    }
+    socket_address = a;
+    listener = s;
+    if (chmod(a.sun_path, 0600) || chown(a.sun_path, target_uid, -1) || listen(s, 2))
+        close_control_stream();
+}
+static bool valid_control_report(const uint8_t *p,size_t n){
+    if(n!=78||p[0]!=49||(p[1]&15)!=1||(p[9]&15)>8)return false;
+    uint8_t head=0xa1;
+    uint32_t crc;
+    memcpy(&crc,p+74,4);
+    return crc==ds5_crc32(ds5_crc32(0,&head,1),p,74);
+}
+static void send_control_frame(const uint8_t *p,size_t n,uint64_t t){
+    if(listener<0||!valid_control_report(p,n))return;
+    if(client<0){
+        int s=accept(listener,NULL,NULL);
+        if(s<0)return;
+        uid_t u;gid_t g;int on=1;
+        if(getpeereid(s,&u,&g)||u!=target_uid||nonblock(s)||setsockopt(s,SOL_SOCKET,SO_NOSIGPIPE,&on,sizeof on)){close(s);return;}
+        client=s;
+    }
+    // Fixed 24-byte frame: native uint64 uptime in nanoseconds, six axes,
+    // three button bytes, one touch point and three reserved bytes.
+    uint8_t frame[24]={0};
+    memcpy(frame,&t,8);
+    memcpy(frame+8,p+2,6);
+    memcpy(frame+14,p+9,3);
+    memcpy(frame+17,p+34,4);
+    ssize_t r=send(client,frame,sizeof frame,0);
+    if(r!=sizeof frame && !(r<0 && (errno==EAGAIN||errno==EWOULDBLOCK))){close(client);client=-1;}
+}
+
 static void mic_sink(void *ctx, const float *pcm, uint32_t frames) {
     ds5_engine *e = ctx;
     ds5_ring_write(&e->mic_ring, pcm, frames);
@@ -241,6 +318,7 @@ static void on_input_report(void *ctx, IOReturn result, void *sender, IOHIDRepor
         return;
     uint64_t t = now_ns();
     stats_note_input(e, t);
+    if (e->mic_decoding) send_control_frame(report, (size_t)len, t);
     if (!e->mic_decoding || !ds5_is_mic_report(report, (size_t)len))
         return;
     ds5_mic_result r = ds5_mic_decoder_push(&e->mic_dec, report, (size_t)len, mic_sink, e);
@@ -309,6 +387,7 @@ static ds5_status mic_open_sequence(ds5_engine *e) {
         return DS5_ERR_IO;
     }
     e->mic_decoding = true;
+    if (!e->owns_shm) open_control_stream();
     e->mic_frame_seen = false;
     e->mic_gave_up = false;
     e->mic_open_resends = 0;
@@ -320,6 +399,7 @@ static ds5_status mic_open_sequence(ds5_engine *e) {
 // Mic close (B) twice ~20 ms apart -> release the seize -> back to shared.
 static void mic_close_sequence(ds5_engine *e) {
     e->mic_decoding = false;
+    if (!e->owns_shm) close_control_stream();
     if (!e->device)
         return;
     send_mic_toggle(e, false);
@@ -390,6 +470,7 @@ static void detach_device(ds5_engine *e, bool notify) {
     e->mic_open = false;
     pthread_mutex_unlock(&e->send_lock);
     e->mic_decoding = false;
+    if (!e->owns_shm) close_control_stream();
     e->seized = false;
     atomic_store(&e->exclusive, false);
 
