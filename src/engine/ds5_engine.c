@@ -82,6 +82,7 @@ struct ds5_engine {
     bool seized;
     uint8_t *input_buf;
     ds5_mic_decoder mic_dec;
+    bool microphone_muted, mute_button_down;
     bool mic_decoding; // our mic session is open: decode mic frames
     bool mic_frame_seen;
     bool mic_gave_up;
@@ -231,9 +232,36 @@ static bool send_speaker_report(ds5_engine *e, const uint8_t *frame1, const uint
 
 static void mic_sink(void *ctx, const float *pcm, uint32_t frames) {
     ds5_engine *e = ctx;
-    ds5_ring_write(&e->mic_ring, pcm, frames);
+    static const float silence[480]={0};
+    if(!e->microphone_muted) ds5_ring_write(&e->mic_ring, pcm, frames);
+    else while(frames){
+        uint32_t n=frames>480 ? 480 : frames;
+        ds5_ring_write(&e->mic_ring,silence,n);
+        frames-=n;
+    }
 }
 
+static bool valid_control_report(const uint8_t *p,size_t n){
+    if (n != 78 || p[0] != DS5_INPUT_REPORT_ID || (p[1] & 15) != 1 || (p[9] & 15) > 8)
+        return false;
+    const uint8_t head = 0xA1;
+    uint32_t crc;
+    memcpy(&crc, p + 74, sizeof crc);
+    return crc == ds5_crc32(ds5_crc32(0, &head, 1), p, 74);
+}
+
+static void update_mute_led(ds5_engine *e){
+    uint8_t rep[78]={0};
+    pthread_mutex_lock(&e->send_lock);
+    if(e->send_dev){
+        rep[0]=49;rep[1]=(e->counters.seq++ & 15)<<4;rep[2]=16;
+        rep[4]=1;rep[11]=e->microphone_muted?1:0;
+        ds5_report_seal(rep,78);
+        IOReturn status=IOHIDDeviceSetReport(e->send_dev,kIOHIDReportTypeOutput,49,rep,78);
+        if(status)os_log_error(g_log,"mute LED write failed 0x%x",status);
+    }
+    pthread_mutex_unlock(&e->send_lock);
+}
 static void on_input_report(void *ctx, IOReturn result, void *sender, IOHIDReportType type, uint32_t report_id,
                             uint8_t *report, CFIndex len) {
     ds5_engine *e = ctx;
@@ -241,6 +269,14 @@ static void on_input_report(void *ctx, IOReturn result, void *sender, IOHIDRepor
         return;
     uint64_t t = now_ns();
     stats_note_input(e, t);
+    if(valid_control_report(report,(size_t)len)){
+        bool held=(report[11]&4)!=0;
+        if(held&&!e->mute_button_down){
+            e->microphone_muted=!e->microphone_muted;
+            update_mute_led(e);
+        }
+        e->mute_button_down=held;
+    }
     if (!e->mic_decoding || !ds5_is_mic_report(report, (size_t)len))
         return;
     ds5_mic_result r = ds5_mic_decoder_push(&e->mic_dec, report, (size_t)len, mic_sink, e);
@@ -309,6 +345,7 @@ static ds5_status mic_open_sequence(ds5_engine *e) {
         return DS5_ERR_IO;
     }
     e->mic_decoding = true;
+    update_mute_led(e);
     e->mic_frame_seen = false;
     e->mic_gave_up = false;
     e->mic_open_resends = 0;
@@ -373,6 +410,8 @@ static bool attach_device(ds5_engine *e, IOHIDDeviceRef dev) {
     if (atomic_load(&e->speaker_running) && mic != DS5_OK)
         send_config(e);
 
+    e->mute_button_down=false;
+    update_mute_led(e);
     atomic_store(&e->connected, true);
     os_log_info(g_log, "DualSense connected");
     if (e->presence)
